@@ -61,16 +61,8 @@ export interface NormalizedAgentEvent {
   // true only for a genuine new turn (Claude UserPromptSubmit), so the renderer can
   // clear per-turn fan-out without clearing on every mid-turn tool event.
   newTurn?: boolean
-  /**
-   * Claude only, on the `UserPromptSubmit` that opens a turn: the CLI's own id for that turn
-   * (`prompt_id`). Claude writes the SAME id as `promptId` on every transcript record of the
-   * turn, including the `[Request interrupted by user]` marker it appends when the user presses
-   * Esc / Ctrl+C — the one trace an interrupted turn leaves, because no hook fires for it
-   * (measured on 2.1.285, `__fixtures__/claude/interrupt-capture.json`). The status mirror keeps
-   * this id so a marker can be matched to exactly the turn it ends (`recordTurnInterrupt`), never
-   * to an older one read back from the transcript. `''` when the prompt event has no usable id (none,
-   * or not a plain token) — which CLEARS the mirror's id; absent on every other event.
-   */
+  /** Claude `prompt_id` or Codex `turn_id`, used to match activity to its turn.
+   * An empty id on a new prompt clears the prior turn identity. */
   turnId?: string
   sessionId?: string
   lastMessage?: string
@@ -218,7 +210,7 @@ export interface RawHookEnvelope {
 const SUBAGENT_TOOLS = new Set(['Agent', 'Task'])
 const RECURRING_TOOLS = new Set(['Skill', 'CronCreate', 'ScheduleWakeup'])
 
-/** A Claude turn id (`prompt_id`, a uuid today) as a plain bounded token, else nothing. */
+/** A harness turn id as a plain bounded token, else nothing. */
 const TURN_ID_RE = /^[A-Za-z0-9_-]{1,128}$/
 function turnIdOf(v: unknown): { turnId: string } {
   // '' = "a prompt opened a turn, but with no usable id": the mirror then FORGETS the previous
@@ -509,6 +501,7 @@ interface CodexPayload {
   hook_event_name?: string
   hookEventName?: string
   session_id?: string
+  turn_id?: string
   prompt?: string
   tool_name?: string
   tool_input?: { prompt?: string; question?: string; questions?: { question?: string }[] }
@@ -524,7 +517,11 @@ interface CodexPayload {
 export function normalizeCodex(env: RawHookEnvelope): NormalizedAgentEvent | null {
   const p = env.payload as CodexPayload
   const ev = p.hook_event_name ?? p.hookEventName
-  const base = { nodeId: env.nodeId, agentId: env.agentId, sessionId: p.session_id }
+  const turnId = turnIdOf(p.turn_id).turnId
+  const base = {
+    nodeId: env.nodeId, agentId: env.agentId, sessionId: p.session_id,
+    ...(turnId ? { turnId } : {})
+  }
 
   // Subagent fan-out (spawn_agent). Keyed by agent_id — the child's rollout/session uuid —
   // NOT tool_use_id: the spawn tool's Pre/PostToolUse and the SubagentStart it launches carry
@@ -552,7 +549,7 @@ export function normalizeCodex(env: RawHookEnvelope): NormalizedAgentEvent | nul
   // UserPromptSubmit is codex's turn start — flag newTurn so the renderer clears
   // per-turn fan-out once per turn, not on every tool event.
   if (ev === 'UserPromptSubmit') {
-    return { ...base, kind: 'state', state: 'working', newTurn: true }
+    return { ...base, kind: 'state', state: 'working', newTurn: true, ...turnIdOf(p.turn_id) }
   }
   // `request_user_input` is Codex's ask-the-user tool, and it is NOT a blocking tool: the
   // turn ENDS (Stop fires) with the question still unanswered, and the answer arrives as a

@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import fs from 'fs'
 import os from 'os'
 import path from 'path'
-import { normalizeClaude, type NormalizedAgentEvent } from '@shared/agents/normalize'
+import { normalizeClaude, normalizeCodex, type NormalizedAgentEvent } from '@shared/agents/normalize'
 import { syntheticAnsweredEvent } from './agents/pending-approvals'
 import {
   reduceEntry,
@@ -10,6 +10,7 @@ import {
   filterMirrorForNodes,
   onMirrorFlush,
   recordAgentEvent,
+  reaffirmIsStale,
   recordRawToolEvent,
   recordContextUsage,
   clearNode,
@@ -56,6 +57,74 @@ import {
 function ev(partial: Partial<NormalizedAgentEvent>): NormalizedAgentEvent {
   return { nodeId: 'n1', agentId: 'claude', kind: 'state', ...partial } as NormalizedAgentEvent
 }
+
+describe('Codex completed turn delivery', () => {
+  const forwarded: NormalizedAgentEvent[] = []
+  function dispatch(event: string, turnId: string | null = 'turn-1', sessionId = 'session-1') {
+    const normalized = normalizeCodex({
+      agentId: 'codex', nodeId: 'n1',
+      payload: {
+        hook_event_name: event, session_id: sessionId, tool_name: 'shell',
+        ...(turnId === null ? {} : { turn_id: turnId })
+      }
+    })!
+    if (reaffirmIsStale(normalized)) return
+    forwarded.push(recordAgentEvent(normalized))
+  }
+
+  beforeEach(() => {
+    _resetForTest()
+    forwarded.length = 0
+    vi.useFakeTimers()
+    vi.setSystemTime(1000)
+  })
+  afterEach(() => { _resetForTest(); vi.useRealTimers() })
+
+  it.each(['PreToolUse', 'PostToolUse'])('keeps a finished turn idle after a delayed %s', (event) => {
+    dispatch('UserPromptSubmit')
+    dispatch('Stop')
+    const finished = _snapshot().n1
+    vi.advanceTimersByTime(DONE_HOLDOFF_MS + 1)
+    dispatch(event)
+    expect(_snapshot().n1.state).toBe('done')
+    expect(_snapshot().n1.updatedAt).toBe(finished.updatedAt)
+    expect(forwarded.map(e => e.state)).toEqual(['working', 'done'])
+  })
+
+  it('accepts a genuine next turn and its tool activity', () => {
+    dispatch('UserPromptSubmit')
+    dispatch('Stop')
+    dispatch('UserPromptSubmit', 'turn-2')
+    dispatch('PreToolUse', 'turn-2')
+    expect(_snapshot().n1.state).toBe('working')
+    expect(forwarded).toHaveLength(4)
+  })
+
+  it('keeps legacy tool events without a turn id on the existing recovery path', () => {
+    dispatch('UserPromptSubmit')
+    dispatch('Stop')
+    vi.advanceTimersByTime(DONE_HOLDOFF_MS + 1)
+    dispatch('PreToolUse', null)
+    expect(_snapshot().n1.state).toBe('working')
+  })
+
+  it('does not discard an event from another session as activity of the completed turn', () => {
+    dispatch('UserPromptSubmit')
+    dispatch('Stop')
+    vi.advanceTimersByTime(DONE_HOLDOFF_MS + 1)
+    dispatch('PreToolUse', 'turn-1', 'session-2')
+    expect(_snapshot().n1.sessionId).toBe('session-2')
+    expect(_snapshot().n1.state).toBe('working')
+  })
+
+  it('recovers a different turn when its prompt hook was missed', () => {
+    dispatch('UserPromptSubmit')
+    dispatch('Stop')
+    vi.advanceTimersByTime(DONE_HOLDOFF_MS + 1)
+    dispatch('PreToolUse', 'turn-2')
+    expect(_snapshot().n1.state).toBe('working')
+  })
+})
 
 describe('reduceEntry (main-state reduction)', () => {
   it('reduces working → done and records the turn end', () => {

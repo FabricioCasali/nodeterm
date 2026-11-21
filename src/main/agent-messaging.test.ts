@@ -180,14 +180,16 @@ describe('deliverFromControl', () => {
     expect(after.outcome.kind).toBe('delivered')
   })
 
-  it('enforces the per-turn fan-out cap across DIFFERENT targets, reset by the sender newTurn', async () => {
+  it.each(['newTurn', 'clock'])('resumes fan-out delivery across different targets through %s', async (reset) => {
     // Distinct targets so the pair limiter never fires; the fan-out cap is what refuses.
     const nodes = Array.from({ length: FANOUT_PER_TURN + 1 }, (_, i) => ({
       id: `t${i}`,
       title: `T${i}`,
       agentId: 'claude'
     }))
+    let now = 1_000_000
     const deps = fakeDeps({
+      now: () => now,
       projects: () => [{ id: 'p1', nodes: [{ id: 'a1', title: 'Alpha', agentId: 'claude' }, ...nodes] }],
       subscribeReceipts: (cb) => {
         const t = setTimeout(() => {
@@ -202,10 +204,15 @@ describe('deliverFromControl', () => {
     }
     const over = await deliverFromControl(req({ targetNodeId: `t${FANOUT_PER_TURN}` }), deps)
     expect(over.outcome.kind).toBe('rateLimited')
-    // The sender's own newTurn resets the budget — the same edge normalize.ts flags for this.
-    onMessagingAgentEvent({ nodeId: 'a1', agentId: 'claude', kind: 'state', state: 'working', newTurn: true } as never)
+    if (reset === 'newTurn') {
+      onMessagingAgentEvent({ nodeId: 'a1', agentId: 'claude', kind: 'state', state: 'working', newTurn: true } as never)
+    } else {
+      if (over.outcome.kind !== 'rateLimited') throw new Error('Expected the fan-out limit')
+      now += over.outcome.retryAfterMs
+    }
     const fresh = await deliverFromControl(req({ targetNodeId: `t${FANOUT_PER_TURN}` }), deps)
     expect(fresh.outcome.kind).toBe('delivered')
+    expect(deps.rec.sent.map(s => s.nodeId)).toEqual(nodes.map(n => n.id))
   })
 
   it('the fan-out cap holds under CONCURRENT sends to distinct targets', async () => {
