@@ -2175,8 +2175,14 @@ function withBackgroundWork(next: MirrorEntry, ev: NormalizedAgentEvent): Mirror
  * a new turn — relighting it would leave WORKING with nothing to end it).
  */
 export function reaffirmIsStale(ev: NormalizedAgentEvent): boolean {
-  if (ev?.reaffirm !== true) return false
   const e = state.get(ev.nodeId)
+  // A tool event from a completed Codex turn can arrive after the timed done holdoff.
+  if (
+    ev.agentId === 'codex' && e?.agentId === 'codex' &&
+    ev.kind === 'state' && ev.state === 'working' && !ev.newTurn && e.state === 'done' &&
+    !!ev.sessionId && ev.sessionId === e.sessionId && !!ev.turnId && ev.turnId === e.turnId
+  ) return true
+  if (ev.reaffirm !== true) return false
   return e?.state === 'waiting' || e?.state === 'blocked' || (e?.state === 'done' && e.backgroundWork === true)
 }
 
