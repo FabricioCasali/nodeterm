@@ -203,6 +203,45 @@ export interface DeliveryFacts {
    * cannot act on. `undefined` therefore means "not asked yet", not "no".
    */
   pasteAware?: boolean
+  /** The clock, for the one gate that measures a quiet window (`settledSessionStart`). Absent ⇒
+   *  that window can never be shown to have passed, so the gate stays as strict as before. */
+  now?: number
+}
+
+/**
+ * How long a CLI must sit quiet after a verified session start before that start is taken as
+ * "idle at its prompt". A launch that carries a prompt submits it within a second or two of its
+ * SessionStart; the window keeps a delivery from racing that first turn.
+ */
+export const SESSION_START_QUIET_MS = 15_000
+
+/**
+ * The agents whose verified session start, left quiet, stands in for an idle proof. Claude is not
+ * here because it does not need to be: its `idle_prompt` after a verified start commits a verified
+ * `done` (`agent-status-mirror.ts`, `sessionStarted`). Codex has no idle signal at all, so a resumed
+ * Codex idling at its prompt stayed between sessions until a turn it could only get from a message
+ * the gate would not deliver — after an app restart every queued message to it waited out its TTL.
+ */
+const SESSION_START_IDLE_AGENTS: ReadonlySet<string> = new Set(['codex'])
+
+/**
+ * A verified session start this run, with nothing committed since, from a current hook script on a
+ * node that holds its token, quiet for `SESSION_START_QUIET_MS`. No turn has run in that session,
+ * so nothing can be pending behind the prompt — the same reasoning the mirror's idle rescue uses.
+ */
+function settledSessionStart(
+  f: Pick<DeliveryFacts, 'target' | 'tokenFilePresent' | 'now'>
+): boolean {
+  const e = f.target
+  const started = e?.sessionStarted
+  if (!e || !started || typeof f.now !== 'number') return false
+  if (e.restored === true || e.stateExpired === true || e.state !== undefined) return false
+  if (!SESSION_START_IDLE_AGENTS.has(String(started.agentId))) return false
+  if (started.sessionId !== e.sessionId || started.agentId !== e.agentId) return false
+  if (!(typeof e.clientRevision === 'number' && e.clientRevision >= MIN_TOKEN_AWARE_REVISION)) return false
+  if (!f.tokenFilePresent) return false
+  if (e.pendingAsk || e.pendingQuestion || e.awaitingInput || e.concurrentApprovalIds?.length) return false
+  return f.now - started.at >= SESSION_START_QUIET_MS
 }
 
 /** The one non-refusal. Kept out of `AgentMessageOutcome` so no caller can return it as a result. */
@@ -320,7 +359,9 @@ function identityRefusal(
   // ended) is not "stale" — it is between sessions, which is `idleRefusal`'s fact. Reporting it as
   // `targetStatusStale` told the caller the identity was the problem, while the real fact is that
   // no turn has been reported since the boundary.
-  if (observed && e.state === undefined && typeof e.verifiedAt === 'number')
+  // `verifiedAt` lives in memory only, so after an app restart a node's verified SessionStart is
+  // its first proof this run; `sessionStarted` records it, and it is the same boundary fact.
+  if (observed && e.state === undefined && (typeof e.verifiedAt === 'number' || e.sessionStarted !== undefined))
     return { kind: 'targetNotIdleUnknown', reason: SESSION_BOUNDARY_REASON }
   return { kind: 'targetStatusStale' }
 }
@@ -355,6 +396,7 @@ export function decidePreProbe(
     | 'target'
     | 'tokenFilePresent'
     | 'targetIsRemote'
+    | 'now'
   >,
   guardedInferred = false
 ): AgentMessageOutcome | null {
@@ -371,6 +413,7 @@ export function decidePreProbe(
   if (typeof f.retryAfterMs === 'number' && f.retryAfterMs > 0)
     return { kind: 'rateLimited', retryAfterMs: f.retryAfterMs }
   if (!f.targetLive) return { kind: 'targetGone' }
+  if (settledSessionStart(f)) return null
   // Identity and idleness are BOTH free — a map lookup and a local stat — so they belong here,
   // ahead of anything that touches a pane. See FIRST_PAID_DECISION.
   const identity = identityRefusal(f)

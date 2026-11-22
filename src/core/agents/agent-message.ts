@@ -395,7 +395,8 @@ export async function deliverAgentMessage(
       targetLive: req.targetLive ?? true,
       target: deps.mirrorEntry(req.targetNodeId),
       tokenFilePresent: deps.tokenFilePresent(req.targetNodeId),
-      targetIsRemote: req.targetIsRemote
+      targetIsRemote: req.targetIsRemote,
+      now: deps.now()
     }, recovery)
     if (cheap) return refuse(cheap)
 
@@ -440,7 +441,8 @@ export async function deliverAgentMessage(
       ...(paneUnreadableDetail ? { paneUnreadableDetail } : {}),
       target: deps.mirrorEntry(req.targetNodeId),
       tokenFilePresent: deps.tokenFilePresent(req.targetNodeId),
-      targetIsRemote: req.targetIsRemote
+      targetIsRemote: req.targetIsRemote,
+      now: deps.now()
       // `pasteAware` deliberately absent: the flag costs a second tmux round-trip and there is no
       // point paying for it to tell a rate-limited caller something it cannot act on.
     }
